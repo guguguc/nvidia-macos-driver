@@ -342,6 +342,57 @@ static void nvmtl_busy_mark_done(NVMTLCommandBuffer *cb) {
 static NSMutableArray<NVMTLCommandBuffer *> *nvmtl_pending_buffers;
 static BOOL nvmtl_pumping;
 static void nvmtl_pump_buffers(void);
+
+// A drawable may keep its block after presentation. Capture only a one-shot
+// ticket, never the drawable, command buffer, or command queue.
+@protocol NVMTLDrawableScheduling
+- (void)addPresentScheduledHandler:(void (^)(id<MTLDrawable>))handler;
+@end
+@interface NVMTLPresentTicket : NSObject {
+    dispatch_group_t _group;
+    atomic_bool _done;
+}
+- (instancetype)initWithGroup:(dispatch_group_t)group;
+- (void)finish;
+@end
+@implementation NVMTLPresentTicket
+- (instancetype)initWithGroup:(dispatch_group_t)group {
+    if ((self = [super init])) {
+        atomic_init(&_done, false);
+        _group = group;
+        dispatch_group_enter(group);
+    }
+    return self;
+}
+- (void)finish {
+    if (!atomic_exchange(&_done, true)) {
+        dispatch_group_leave(_group);
+        _group = nil;
+    }
+}
+- (void)dealloc { [self finish]; }
+@end
+
+// Never block the execution worker or hold up unrelated queues. Install the
+// gate only after this buffer has retired, before releasing its reservation.
+static void nvmtl_present_retire(NVMTLCommandBuffer *cb) {
+    dispatch_group_t group = cb->_presentGroup;
+    if (!group) return;
+    cb->_presentTickets = nil;
+    cb->_presentGroup = nil;
+    if (dispatch_group_wait(group, DISPATCH_TIME_NOW) == 0) return;
+    cb->_queue->_presentGate = group;
+    __weak NVMTLCommandQueue *weakQueue = cb->_queue;
+    dispatch_group_notify(group, dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0), ^{
+        NVMTLCommandQueue *queue = weakQueue;
+        @synchronized ([NVMTLCommandBuffer class]) {
+            if (queue && queue->_presentGate == group) {
+                queue->_presentGate = nil;
+                nvmtl_pump_buffers();
+            }
+        }
+    });
+}
 static BOOL nvmtl_async_commit_on(void) {
     static int on = -1;
     if (on < 0) { const char *e = getenv("NVMTL_ASYNC_COMMIT"); on = !(e && e[0] == '0');
@@ -507,6 +558,7 @@ static int nvmtl_skip_empty_on(void) {
             [nvmtl_quarantined_parts addObject:p];
         }
     }
+    if (error) for (NVMTLPresentTicket *ticket in _presentTickets) [ticket finish];
     if (!error && _presentations.count) {
         // Present on a serial queue of its own, in order, not on the execution queue: -[CAMetalDrawable present] takes the
         // layer's lock, which -[CAMetalLayer nextDrawable] holds on the app's thread, and a hook inside nextDrawable (the
@@ -705,12 +757,12 @@ static void nvmtl_gsub_ahead_pass1(void) {
     NSMutableSet *queues = [NSMutableSet new];
     for (NVMTLCommandBuffer *cb in nvmtl_pending_buffers) {
         id q = cb->_queue;
-        if (!q || [queues containsObject:q]) continue;
+        if (!q || cb->_queue->_presentGate || [queues containsObject:q]) continue;
         [queues addObject:q];
         for (NVMTLQueueReservation *r in [cb->_queue->_reservations copy]) {
             NVMTLCommandBuffer *b = r->buffer;
             if (!b) continue;
-            if (![b nvmtlSubmitAhead]) break;
+            if (![b nvmtlSubmitAhead] || b->_presentGroup) break;
         }
     }
 }
@@ -849,9 +901,10 @@ static void nvmtl_pump_buffers_sync(void) {
                 NSMutableArray *reservations = cb->_queue->_reservations;
                 while (reservations.count && !((NVMTLQueueReservation *)reservations.firstObject)->buffer)
                     [reservations removeObjectAtIndex:0];
-                if (reservations.firstObject != cb->_reservation) continue;
+                if (cb->_queue->_presentGate || reservations.firstObject != cb->_reservation) continue;
                 if ([cb nvmtlAdvancePart]) progress = YES;
                 if (cb->_executionDone) {
+                    nvmtl_present_retire(cb);
                     [cb nvmtlReleaseReservation];
                     [nvmtl_pending_buffers removeObjectIdenticalTo:cb];
                     [cb nvmtlFinishCallbacks];
@@ -916,12 +969,13 @@ static void nvmtl_pump_buffers(void) {
                         NSMutableArray *reservations = cb->_queue->_reservations;
                         while (reservations.count && !((NVMTLQueueReservation *)reservations.firstObject)->buffer)
                             [reservations removeObjectAtIndex:0];
-                        eligible = reservations.firstObject == cb->_reservation;
+                        eligible = !cb->_queue->_presentGate && reservations.firstObject == cb->_reservation;
                     }
                     if (!eligible) continue;
                     if ([cb nvmtlAdvancePart]) progress = YES;
                     @synchronized ([NVMTLCommandBuffer class]) {
                         if (cb->_executionDone) {
+                            nvmtl_present_retire(cb);
                             [cb nvmtlReleaseReservation];
                             [nvmtl_pending_buffers removeObjectIdenticalTo:cb];
                             [cb nvmtlFinishCallbacks];

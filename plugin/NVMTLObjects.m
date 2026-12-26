@@ -7749,15 +7749,30 @@ static void nvmtl_late_present(void) {
     [_presentations addObject:[action copy]];
     _nPresent++;
 }
+- (void)nvmtlScheduleDrawable:(id<MTLDrawable>)drawable presentation:(dispatch_block_t)action {
+    if (!drawable || _committed) return;
+    if ([drawable respondsToSelector:@selector(addPresentScheduledHandler:)]) {
+        if (!_presentGroup) {
+            _presentGroup = dispatch_group_create();
+            _presentTickets = [NSMutableArray new];
+        }
+        NVMTLPresentTicket *ticket = [[NVMTLPresentTicket alloc] initWithGroup:_presentGroup];
+        [_presentTickets addObject:ticket];
+        [(id<NVMTLDrawableScheduling>)drawable addPresentScheduledHandler:^(id<MTLDrawable> __unused d) {
+            [ticket finish];
+        }];
+    }
+    [self nvmtlRecordDrawable:drawable presentation:action];
+}
 - (void)presentDrawable:(id<MTLDrawable>)drawable {
-    [self nvmtlRecordDrawable:drawable presentation:^{ [drawable present]; }];
+    [self nvmtlScheduleDrawable:drawable presentation:^{ [drawable present]; }];
 }
 - (void)presentDrawable:(id<MTLDrawable>)drawable atTime:(CFTimeInterval)t {
-    [self nvmtlRecordDrawable:drawable presentation:^{ [drawable presentAtTime:t]; }];
+    [self nvmtlScheduleDrawable:drawable presentation:^{ [drawable presentAtTime:t]; }];
 }
 - (void)presentDrawable:(id<MTLDrawable>)drawable afterMinimumDuration:(CFTimeInterval)d {
     // a drawable takes a minimum duration from macOS 10.15.4; before that it is presented at once
-    [self nvmtlRecordDrawable:drawable presentation:^{ if (@available(macOS 10.15.4, *)) [drawable presentAfterMinimumDuration:d]; else [drawable present]; }];
+    [self nvmtlScheduleDrawable:drawable presentation:^{ if (@available(macOS 10.15.4, *)) [drawable presentAfterMinimumDuration:d]; else [drawable present]; }];
 }
 
 - (void)pushDebugGroup:(NSString *)g { nvtrace("GROUP %s", g.UTF8String ?: "?"); }
@@ -7831,6 +7846,7 @@ static void nvmtl_late_present(void) {
     }
 }
 - (void)dealloc {
+    for (NVMTLPresentTicket *ticket in _presentTickets) [ticket finish];
     nvmtl_res2_cb_done(self);
     if (!_committed && _c.cb) nvmtl_vk_cmd_abandon(&_c);
     [self nvmtlReleaseCapacity];
